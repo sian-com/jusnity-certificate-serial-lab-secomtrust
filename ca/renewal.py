@@ -35,6 +35,6 @@ def revocation_window() -> dict:
 
 def renewal_info(cert: dict) -> dict:
     """証明書の更新時期（suggestedWindow）を返す。影響範囲の証明書は失効の予定より前に入れ替えさせる。"""
-    if cert["cert_id"] in scope.affected_cert_ids():
+    if cert["cert_id"] in {c["cert_id"] for c in scope.affected_certificates()}:
         return {"suggestedWindow": revocation_window()}
     return {"suggestedWindow": standard_window(cert)}

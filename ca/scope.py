@@ -25,6 +25,3 @@ def affected_certificates() -> list[dict]:
         (as_of,),
     )
 
-
-def affected_cert_ids() -> set[str]:
-    return {c["cert_id"] for c in affected_certificates()}
