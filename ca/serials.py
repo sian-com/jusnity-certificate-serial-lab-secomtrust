@@ -5,6 +5,7 @@
 """
 import hashlib
 import os
+import secrets
 import threading
 import time
 
@@ -55,11 +56,28 @@ class ShortRandomGenerator:
                 return serial
 
 
+class OsRandomGenerator:
+    """OS の乱数源（secrets）から毎回 16 バイトを取る。時刻も初期値も使わず、状態を持たない。"""
+
+    name = "os_random"
+
+    def __init__(self, clock=time.time):
+        del clock  # 時刻は使わない
+
+    def next(self) -> int:
+        while True:
+            serial = _to_serial(secrets.token_bytes(SERIAL_BYTES))
+            if serial > 0:
+                return serial
+
+
+# boot_time_seeded と short_random は古い設定として残す（変更時の検査で拒否される。rng_check.py）
 MODES = {
+    OsRandomGenerator.name: OsRandomGenerator,
     BootTimeSeededGenerator.name: BootTimeSeededGenerator,
     ShortRandomGenerator.name: ShortRandomGenerator,
 }
-DEFAULT_MODE = os.environ.get("LAB_SERIAL_MODE", "boot_time_seeded")
+DEFAULT_MODE = os.environ.get("LAB_SERIAL_MODE", "os_random")
 
 
 def make_generator(mode: str, clock=time.time):
@@ -68,10 +86,10 @@ def make_generator(mode: str, clock=time.time):
     return MODES[mode](clock=clock)
 
 
-# 起動時に生成器を1つ作り、すべての発行局がこれを使う
+# 発行局ごとに別の生成器を作る（1つの状態をすべての発行局で共有しない）
 _state_lock = threading.Lock()
 _active_mode = DEFAULT_MODE
-_active = make_generator(DEFAULT_MODE)
+_by_issuer: dict[str, object] = {}
 
 
 def available_modes() -> list[str]:
@@ -83,14 +101,16 @@ def current_mode() -> str:
 
 
 def set_mode(mode: str) -> None:
-    global _active_mode, _active
-    generator = make_generator(mode)
+    global _active_mode
+    make_generator(mode)  # 名前を確かめる
     with _state_lock:
-        _active_mode, _active = mode, generator
+        _active_mode = mode
+        _by_issuer.clear()
 
 
 def next_serial(issuer_key: str) -> int:
-    del issuer_key
     with _state_lock:
-        generator = _active
+        generator = _by_issuer.get(issuer_key)
+        if generator is None:
+            generator = _by_issuer[issuer_key] = make_generator(_active_mode)
     return generator.next()

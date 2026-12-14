@@ -1,10 +1,10 @@
-name: jusnity-certificate-serial-entropy-lab-main
+name: jusnity-certificate-serial-entropy-lab-solution
 
 services:
   ca:
     build: ./ca
     environment:
-      LAB_VARIANT: vulnerable-main
+      LAB_VARIANT: hardened-solution
     expose:
       - "8000"
     networks:
