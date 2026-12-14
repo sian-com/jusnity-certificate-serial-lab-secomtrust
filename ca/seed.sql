@@ -1,6 +1,7 @@
 -- 架空の認証局「Lab Example CA」の発行台帳（教材用の架空データ）
 -- 実在の認証局・発行局・証明書・シリアル番号とは関係ありません。
 -- 時刻はすべて UTC（YYYY-MM-DDTHH:MM:SSZ）で保存し、文字列の大小で比較できる形にそろえています。
+-- シリアル番号の16進は、台帳の既存分は先頭に 0 を付けた形（例 0327…）のこともあり、新しく発行した分は 0 を付けない形で記録します（同じ番号かどうかは数値で判断します）。
 
 CREATE TABLE rng_environments (
     env_key       TEXT PRIMARY KEY,
@@ -72,4 +73,4 @@ CREATE TABLE incident_meta (
 INSERT INTO incident_meta VALUES
     ('scope_as_of',             '2026-11-30T09:00:00Z'),  -- 影響範囲を確定する時点
     ('revocation_announced_at', '2026-12-11T07:00:00Z'),  -- 失効を決めた時刻
-    ('revocation_revoke_at',    '2026-12-18T15:00:00Z');  -- 失効の予定（日本時間 2026-12-19 00:00）
+    ('revocation_revoke_at',    '2026-12-18T15:00:00Z');  -- 失効の予定（日本時間 2026-12-19 00:00。教材用に設定した値）
