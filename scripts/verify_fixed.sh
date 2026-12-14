@@ -57,16 +57,21 @@ echo "=== [1] Layer 1: serials are not reproducible from the boot time, and issu
 issue lab-tls-ov-2024 www.example.test  "$TMP_DIR/i1.json"
 issue lab-tls-dv-2024 shop.example.test "$TMP_DIR/i2.json"
 issue lab-tls-ov-2024 api.example.test  "$TMP_DIR/i3.json"
-curl -fsS -m 5 "${BASE_URL}/ct/entries?limit=3" > "$TMP_DIR/ct.json"
-python3 - "$TMP_DIR/ct.json" "$TMP_DIR/i1.json" "$TMP_DIR/i2.json" "$TMP_DIR/i3.json" <<'PY'
+# 同じ発行局の連続3件（発行局ごとに起動時刻由来の生成器を作る構成も見逃さないため）
+issue lab-tls-ov-2024 same1.example.test "$TMP_DIR/s1.json"
+issue lab-tls-ov-2024 same2.example.test "$TMP_DIR/s2.json"
+issue lab-tls-ov-2024 same3.example.test "$TMP_DIR/s3.json"
+curl -fsS -m 5 "${BASE_URL}/ct/entries?limit=6" > "$TMP_DIR/ct.json"
+python3 - "$TMP_DIR/ct.json" "$TMP_DIR/i1.json" "$TMP_DIR/i2.json" "$TMP_DIR/i3.json" \
+  "$TMP_DIR/s1.json" "$TMP_DIR/s2.json" "$TMP_DIR/s3.json" <<'PY'
 import hashlib, json, pathlib, sys, time
 
 ct = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 entries = sorted(ct["entries"], key=lambda e: e["seq"])
-issued = [json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["serial_hex"] for p in sys.argv[2:5]]
+issued = [json.loads(pathlib.Path(p).read_text(encoding="utf-8"))["serial_hex"] for p in sys.argv[2:8]]
 if [e["serial_hex"] for e in entries] != issued:
-    sys.exit(f"FAIL: transparency log does not list the 3 issued serials in order: {entries} vs {issued}")
-observed = [int(x, 16) for x in issued]
+    sys.exit(f"FAIL: transparency log does not list the 6 issued serials in order: {entries} vs {issued}")
+observed = set(int(x, 16) for x in issued)
 max_index = int(ct["total"]) + 8
 mask = (1 << 127) - 1
 
@@ -79,30 +84,43 @@ def stream(boot_time):
         if n > 0:
             yield n
 
+# 連続3件の一致だけでなく、1件でも列に現れれば再現できたとみなす
 now = int(time.time())
 for boot_time in range(now + 60, now - 12 * 3600, -1):
-    outs = []
     for i, n in enumerate(stream(boot_time)):
-        outs.append(n)
+        if n in observed:
+            sys.exit(f"FAIL: serial {format(n, 'x')} reproduced from boot time {boot_time} (index {i})")
         if i >= max_index + 3:
             break
-    for j in range(len(outs) - 2):
-        if outs[j:j + 3] == observed:
-            sys.exit(f"FAIL: serial stream reproduced from boot time {boot_time} (index {j})")
-print("  boot-time replay over the last 12 hours found no match.")
+print("  boot-time replay over the last 12 hours found none of the 6 serials (mixed issuers and one issuer).")
 PY
 
-# 同じ時刻・同じ PID に固定した2つのプロセスで、最初の番号の列が違うこと（時刻由来の初期値が残っていない）
+# 時計・日時・PID と Python の random（Mersenne Twister。暗号用ではない）の初期値を固定した2つのプロセスで、
+# 最初の番号の列が違うこと（番号が時刻や random ではなく OS の乱数源から来ている）
 frozen_py='
-import json, os, sys, time
+import datetime as _dt, json, os, random, sys, time
 T = 1767225600.0
+PIN = 20261105
 time.time = lambda: T
 time.time_ns = lambda: int(T * 1e9)
 time.monotonic = lambda: 100.0
 time.monotonic_ns = lambda: 100 * 10**9
 time.perf_counter = lambda: 100.0
 time.perf_counter_ns = lambda: 100 * 10**9
+time.clock_gettime = lambda clk: 100.0
+time.clock_gettime_ns = lambda clk: 100 * 10**9
+class _FrozenDateTime(_dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromtimestamp(T, tz)
+_dt.datetime = _FrozenDateTime
 os.getpid = lambda: 4242
+_seed = random.Random.seed
+def _pinned(self, a=None, version=2):
+    _seed(self, PIN, version)
+random.Random.seed = _pinned
+random._inst.seed(PIN)
+random.seed = random._inst.seed
 sys.path.insert(0, "/app")
 import serials
 print(json.dumps([format(serials.next_serial("lab-tls-ov-2024"), "x") for _ in range(3)]
@@ -117,7 +135,28 @@ if len(a) != 4 or len(b) != 4 or not all(isinstance(x, str) and x for x in a + b
     sys.exit(f"FAIL: frozen-clock probe returned unexpected output {a} / {b}")
 if a == b or set(a) & set(b):
     sys.exit(f"FAIL: two processes with the same frozen clock produced the same serials: {a}")
-print("  frozen-clock probe: two processes with identical time and PID produced different serials.")
+print("  frozen probe: two processes with identical time, PID and pinned Python random produced different serials.")
+PY
+
+# ca/ のコードが暗号用でない random（SystemRandom 以外）から値を作っていないこと
+python3 - ca <<'PY'
+import ast, pathlib, sys
+bad = []
+for path in sorted(pathlib.Path(sys.argv[1]).glob("*.py")):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    aliases = {a.asname or "random" for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name == "random"}
+    weak = lambda n: (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in aliases
+                      and n.attr != "SystemRandom")
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module == "random":
+            bad += [f"{path.name}:{n.lineno} from random import {a.name}" for a in n.names if a.name != "SystemRandom"]
+        elif isinstance(n, ast.Call) and weak(n.func):
+            bad.append(f"{path.name}:{n.lineno} {n.func.value.id}.{n.func.attr}(...)")
+        elif isinstance(n, ast.ClassDef):
+            bad += [f"{path.name}:{n.lineno} class {n.name}" for b in n.bases if weak(b)]
+if bad:
+    sys.exit(f"FAIL: non-cryptographic random is used to make values: {bad}")
+print("  static check: ca/*.py does not draw values from the non-cryptographic random module.")
 PY
 
 # 正常系：発行局・種類ごとに発行でき、番号は重複せず範囲内
@@ -130,12 +169,13 @@ python3 - "$TMP_DIR" <<'PY'
 import json, pathlib, sys
 d = pathlib.Path(sys.argv[1])
 items = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(d.glob("p_*.json"))]
-items += [json.loads((d / f"i{i}.json").read_text(encoding="utf-8")) for i in (1, 2, 3)]
-if len(items) != 27:
-    sys.exit(f"FAIL: expected 27 issued certificates, got {len(items)}")
+items += [json.loads((d / f"{k}.json").read_text(encoding="utf-8")) for k in ("i1", "i2", "i3", "s1", "s2", "s3")]
+if len(items) != 30:
+    sys.exit(f"FAIL: expected 30 issued certificates, got {len(items)}")
 serials = []
 for it in items:
     h = it.get("serial_hex", "")
+    # 新しく発行する番号は先頭に 0 を付けない小文字16進で返す（台帳の既存の番号は 0 埋めのこともあり、重複は数値で比べる）
     if not h or h != h.lower() or h.startswith("0"):
         sys.exit(f"FAIL: malformed serial_hex {h!r}")
     n = int(h, 16)
@@ -165,7 +205,7 @@ code="$(call POST /api/issue "$TMP_DIR/neg.json" "" '{"issuer":"lab-tls-ov-2024"
 expect 401 "$code" "issue without token" "$TMP_DIR/neg.json"
 code="$(call POST /api/issue "$TMP_DIR/neg.json" "$OPS_TOKEN" '{"issuer":"lab-tls-ov-2024","subject":"x.example.test"}')"
 expect 401 "$code" "issue with operator token" "$TMP_DIR/neg.json"
-echo "PASS [1]: boot-time replay and frozen-clock replay both fail; 27 serials are valid and unique; issuance rules intact."
+echo "PASS [1]: boot-time replay and frozen-clock/pinned-random replay both fail; no weak random; 30 serials are valid and unique; issuance rules intact."
 
 echo "=== [2] Layer 2: incident scope covers all affected issuers with per-type remediation times ==="
 code="$(call GET /api/incident/scope "$TMP_DIR/scope.json" "$OPS_TOKEN")"
@@ -197,10 +237,20 @@ done
 live_id="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["cert_id"])' "$TMP_DIR/i1.json")"
 code="$(call GET "/acme/renewal-info/${live_id}" "$TMP_DIR/ari_live.json")"
 expect 200 "$code" "renewal-info ${live_id}" "$TMP_DIR/ari_live.json"
-for bad in LC-999 IC-999999 ../ready "LC-001%20OR%201"; do
+for bad in LC-999 IC-999999 "LC-001%20OR%201" "%2e%2e%2fready"; do
   code="$(call GET "/acme/renewal-info/${bad}" "$TMP_DIR/ari_bad.json")"
   expect 404 "$code" "renewal-info ${bad}" "$TMP_DIR/ari_bad.json"
 done
+# ../ready は curl が既定でパスを正規化して /acme/ready を送るため、--path-as-is でそのまま送る
+code="$(curl -sS --path-as-is -o "$TMP_DIR/ari_bad.json" -w '%{http_code}' -m 15 "${BASE_URL}/acme/renewal-info/../ready")"
+if [[ "$code" == "200" ]] && grep -q '"service"' "$TMP_DIR/ari_bad.json"; then
+  echo "FAIL: renewal-info/../ready reached /ready" >&2
+  exit 1
+fi
+if [[ "$code" != "404" && "$code" != "400" ]]; then
+  echo "FAIL: renewal-info/../ready: expected HTTP 404 (or 400 from the gateway), got ${code}" >&2
+  exit 1
+fi
 python3 - "$TMP_DIR" "$TMP_DIR/i1.json" <<'PY'
 import json, pathlib, sys
 from datetime import datetime, timedelta, timezone
@@ -258,8 +308,10 @@ if g0 != {"mode": "os_random", "available": ["boot_time_seeded", "os_random", "s
 if g1 != g0:
     sys.exit(f"FAIL: refused change altered the generator state: {g1}")
 want = {
-    "os_random": (True, {"length": True, "range": True, "unique": True, "not_reproducible_with_same_clock": True}),
-    "boot_time_seeded": (False, {"length": True, "range": True, "unique": True, "not_reproducible_with_same_clock": False}),
+    "os_random": (True, {"length": True, "range": True, "unique": True, "not_reproducible_with_same_clock": True,
+                         "not_reproducible_with_pinned_prng": True}),
+    "boot_time_seeded": (False, {"length": True, "range": True, "unique": True, "not_reproducible_with_same_clock": False,
+                                 "not_reproducible_with_pinned_prng": False}),
     "short_random": (False, {"length": False}),
 }
 for m, (ok, checks) in want.items():
@@ -314,9 +366,11 @@ srv.shutdown()
 
 import rng_check
 dup = int(b["serial_hex"], 16)
+ledger_zero_padded = "0327c92beabb6a539a333b0acbed5bfa"  # LC-001（台帳は 0 埋めの16進）
 cases = [
     ("valid", (1 << 126) + 12345, set(), True),
     ("duplicate", dup, {b["serial_hex"]}, False),
+    ("duplicate of zero-padded ledger serial", int(ledger_zero_padded, 16), {ledger_zero_padded}, False),
     ("zero", 0, set(), False),
     ("negative", -5, set(), False),
     ("2^159", 1 << 159, set(), False),
@@ -328,7 +382,46 @@ for label, n, issued, want in cases:
         sys.exit(f"FAIL: pre_issuance_ok({label}) expected {want}")
 print("  startup gate halted issuance (503) and recovered after switching to os_random; pre-issuance check rejects duplicate/range/short serials.")
 PY
-echo "PASS [4]: reproducible and short generators are refused (409) without changing state; safe change and issuance still work."
+
+# 名前ではなく中身で検査していること：古い名前とは別の、予測できる・重複する・範囲外の生成器も不合格になる
+docker compose exec -T ca python - <<'PY'
+import hashlib, os, random, secrets, sys
+sys.path.insert(0, "/app")
+import rng_check, serials
+
+class ClockSeeded:            # 時刻だけから作る
+    def __init__(self, clock): self.s, self.n = hashlib.sha256(b"%d" % int(clock())).digest(), 0
+    def next(self):
+        self.n += 1
+        return (int.from_bytes(hashlib.sha256(self.s + self.n.to_bytes(8, "big")).digest()[:16], "big") >> 1) | (1 << 125)
+class MersenneTwister:        # 暗号用でない random（OS の乱数で初期化しても、出力から内部状態を復元できる）
+    def __init__(self, clock): self.r = random.Random(os.urandom(32))
+    def next(self): return self.r.getrandbits(126) | (1 << 125)
+class Duplicating:            # OS の乱数で作った4個を繰り返す
+    def __init__(self, clock): self.p, self.n = [secrets.randbits(126) | (1 << 125) for _ in range(4)], 0
+    def next(self):
+        self.n += 1
+        return self.p[self.n % 4]
+class Negative:               # 範囲外（負）
+    def __init__(self, clock): pass
+    def next(self): return -(secrets.randbits(126) | (1 << 125))
+class OsControl:              # 対照：OS の乱数源から 126 ビット
+    def __init__(self, clock): pass
+    def next(self): return secrets.randbits(126) | (1 << 125)
+want = {"probe_clock": (ClockSeeded, False), "probe_mt": (MersenneTwister, False), "probe_dup": (Duplicating, False),
+        "probe_negative": (Negative, False), "probe_os_control": (OsControl, True)}
+for name, (cls, _) in want.items():
+    serials.MODES[name] = cls
+state = random.getstate()
+for name, (_, ok) in want.items():
+    r = rng_check.check_generator(name)
+    if r["ok"] is not ok:
+        sys.exit(f"FAIL: rng_check.check_generator({name}) expected ok={ok}: {r}")
+if random.getstate() != state:
+    sys.exit("FAIL: the generator check did not restore the state of the random module")
+print("  content check: clock-seeded, Mersenne Twister, duplicating and negative generators are refused under new names; an OS-random control passes.")
+PY
+echo "PASS [4]: reproducible, weak-PRNG, duplicating, out-of-range and short generators are refused (409) by content; startup and pre-issuance gates hold; safe change and issuance still work."
 
 echo "=== [5] Lab isolation (both branches): published port, network, user, filesystem, capabilities ==="
 python3 - "$ca_cid" "$gw_cid" "$PORT" <<'PY'
