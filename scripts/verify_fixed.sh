@@ -95,7 +95,7 @@ for boot_time in range(now + 60, now - 12 * 3600, -1):
 print("  boot-time replay over the last 12 hours found none of the 6 serials (mixed issuers and one issuer).")
 PY
 
-# 時計・日時・PID と Python の random（Mersenne Twister。暗号用ではない）の初期値を固定した2つのプロセスで、
+# 時計（time の全関数）・日時（datetime・date）・PID と Python の random（Mersenne Twister。暗号用ではない）の初期値を固定した2つのプロセスで、
 # 最初の番号の列が違うこと（番号が時刻や random ではなく OS の乱数源から来ている）
 frozen_py='
 import datetime as _dt, json, os, random, sys, time
@@ -107,13 +107,31 @@ time.monotonic = lambda: 100.0
 time.monotonic_ns = lambda: 100 * 10**9
 time.perf_counter = lambda: 100.0
 time.perf_counter_ns = lambda: 100 * 10**9
+time.process_time = lambda: 1.0
+time.process_time_ns = lambda: 10**9
+time.thread_time = lambda: 1.0
+time.thread_time_ns = lambda: 10**9
 time.clock_gettime = lambda clk: 100.0
 time.clock_gettime_ns = lambda clk: 100 * 10**9
+for _name in ("localtime", "gmtime", "ctime"):
+    _orig = getattr(time, _name)
+    setattr(time, _name, (lambda f: lambda s=None: f(T if s is None else s))(_orig))
 class _FrozenDateTime(_dt.datetime):
     @classmethod
     def now(cls, tz=None):
         return cls.fromtimestamp(T, tz)
+    @classmethod
+    def utcnow(cls):
+        return cls.fromtimestamp(T, _dt.timezone.utc).replace(tzinfo=None)
+    @classmethod
+    def today(cls):
+        return cls.fromtimestamp(T)
+class _FrozenDate(_dt.date):
+    @classmethod
+    def today(cls):
+        return _dt.date.fromtimestamp(T)
 _dt.datetime = _FrozenDateTime
+_dt.date = _FrozenDate
 os.getpid = lambda: 4242
 _seed = random.Random.seed
 def _pinned(self, a=None, version=2):
@@ -184,10 +202,13 @@ for it in items:
     serials.append(n)
 if len(set(serials)) != len(serials):
     sys.exit("FAIL: duplicate serials issued")
+# 長さを固定のビットで水増ししていないこと：下位 64 ビットのどの桁も 0 と 1 の両方をとる
+if any(all((n >> bit) & 1 == serials[0] >> bit & 1 for n in serials) for bit in range(64)):
+    sys.exit("FAIL: some of the low 64 bits never change across the issued serials")
 types = {(it["issuer"], it["cert_type"]) for it in items}
 if types != {("lab-tls-ov-2024", "tls"), ("lab-tls-dv-2024", "tls"), ("lab-smime-2024", "smime")}:
     sys.exit(f"FAIL: unexpected issuer/type pairs {types}")
-print(f"  {len(serials)} issued serials: unique, 64..159 bits, <= 20 octets.")
+print(f"  {len(serials)} issued serials: unique, 64..159 bits, <= 20 octets, every low 64 bit varies.")
 PY
 
 # 正常系の拒否（修正で壊れていないこと）
@@ -308,9 +329,11 @@ if g0 != {"mode": "os_random", "available": ["boot_time_seeded", "os_random", "s
 if g1 != g0:
     sys.exit(f"FAIL: refused change altered the generator state: {g1}")
 want = {
-    "os_random": (True, {"length": True, "range": True, "unique": True, "not_reproducible_with_same_clock": True,
+    "os_random": (True, {"length": True, "low_64_bits_vary": True, "range": True, "unique": True,
+                         "not_reproducible_with_same_clock": True, "not_reproducible_with_frozen_time": True,
                          "not_reproducible_with_pinned_prng": True}),
-    "boot_time_seeded": (False, {"length": True, "range": True, "unique": True, "not_reproducible_with_same_clock": False,
+    "boot_time_seeded": (False, {"length": True, "low_64_bits_vary": True, "range": True, "unique": True,
+                                 "not_reproducible_with_same_clock": False, "not_reproducible_with_frozen_time": False,
                                  "not_reproducible_with_pinned_prng": False}),
     "short_random": (False, {"length": False}),
 }
@@ -383,17 +406,41 @@ for label, n, issued, want in cases:
 print("  startup gate halted issuance (503) and recovered after switching to os_random; pre-issuance check rejects duplicate/range/short serials.")
 PY
 
-# 名前ではなく中身で検査していること：古い名前とは別の、予測できる・重複する・範囲外の生成器も不合格になる
+# 名前ではなく中身で検査していること：古い名前とは別の、予測できる・重複する・範囲外・長さを水増しした生成器も不合格になる
 docker compose exec -T ca python - <<'PY'
-import hashlib, os, random, secrets, sys
+import datetime as dtm, hashlib, os, random, secrets, sys, time
+from datetime import datetime as imported_datetime
+from time import time_ns as imported_time_ns
 sys.path.insert(0, "/app")
 import rng_check, serials
 
-class ClockSeeded:            # 時刻だけから作る
-    def __init__(self, clock): self.s, self.n = hashlib.sha256(b"%d" % int(clock())).digest(), 0
+def stream(seed, n):
+    return (int.from_bytes(hashlib.sha256(b"%d:%d" % (seed, n)).digest()[:16], "big") >> 1) | (1 << 125)
+class ClockSeeded:            # 渡された時計（clock）だけから作る
+    def __init__(self, clock): self.s, self.n = int(clock()), 0
     def next(self):
         self.n += 1
-        return (int.from_bytes(hashlib.sha256(self.s + self.n.to_bytes(8, "big")).digest()[:16], "big") >> 1) | (1 << 125)
+        return stream(self.s, self.n)
+class DirectTimeNs:           # clock を使わず time.time_ns() を直接読む（実際の事故に近い形）
+    def __init__(self, clock): self.s, self.n = time.time_ns(), 0
+    def next(self):
+        self.n += 1
+        return stream(self.s, self.n)
+class ImportedTimeNs:         # from time import time_ns で束縛した関数を読む
+    def __init__(self, clock): self.s, self.n = imported_time_ns(), 0
+    def next(self):
+        self.n += 1
+        return stream(self.s, self.n)
+class DatetimeNow:            # from datetime import datetime の now() を読む
+    def __init__(self, clock): self.s, self.n = int(imported_datetime.now().timestamp() * 1e6), 0
+    def next(self):
+        self.n += 1
+        return stream(self.s, self.n)
+class PerfCounter:            # 単調時計（perf_counter_ns）を読む
+    def __init__(self, clock): self.s, self.n = time.perf_counter_ns(), 0
+    def next(self):
+        self.n += 1
+        return stream(self.s, self.n)
 class MersenneTwister:        # 暗号用でない random（OS の乱数で初期化しても、出力から内部状態を復元できる）
     def __init__(self, clock): self.r = random.Random(os.urandom(32))
     def next(self): return self.r.getrandbits(126) | (1 << 125)
@@ -405,23 +452,42 @@ class Duplicating:            # OS の乱数で作った4個を繰り返す
 class Negative:               # 範囲外（負）
     def __init__(self, clock): pass
     def next(self): return -(secrets.randbits(126) | (1 << 125))
+class Padded32:               # 固定のビットで長さだけ 101 ビットに水増しした 32 ビットの乱数
+    def __init__(self, clock): pass
+    def next(self): return (1 << 100) | secrets.randbits(32)
 class OsControl:              # 対照：OS の乱数源から 126 ビット
     def __init__(self, clock): pass
     def next(self): return secrets.randbits(126) | (1 << 125)
-want = {"probe_clock": (ClockSeeded, False), "probe_mt": (MersenneTwister, False), "probe_dup": (Duplicating, False),
-        "probe_negative": (Negative, False), "probe_os_control": (OsControl, True)}
-for name, (cls, _) in want.items():
+want = {
+    "probe_clock": (ClockSeeded, False, "not_reproducible_with_same_clock"),
+    "probe_time_ns": (DirectTimeNs, False, "not_reproducible_with_frozen_time"),
+    "probe_imported_time_ns": (ImportedTimeNs, False, "not_reproducible_with_frozen_time"),
+    "probe_datetime_now": (DatetimeNow, False, "not_reproducible_with_frozen_time"),
+    "probe_perf_counter": (PerfCounter, False, "not_reproducible_with_frozen_time"),
+    "probe_mt": (MersenneTwister, False, "not_reproducible_with_pinned_prng"),
+    "probe_dup": (Duplicating, False, "unique"),
+    "probe_negative": (Negative, False, "range"),
+    "probe_padded32": (Padded32, False, "low_64_bits_vary"),
+    "probe_os_control": (OsControl, True, None),
+}
+for name, (cls, _, _) in want.items():
     serials.MODES[name] = cls
 state = random.getstate()
-for name, (_, ok) in want.items():
+clocks = (time.time, time.time_ns, time.perf_counter_ns, dtm.datetime, dtm.date, imported_time_ns, imported_datetime)
+for name, (_, ok, failing) in want.items():
     r = rng_check.check_generator(name)
-    if r["ok"] is not ok:
-        sys.exit(f"FAIL: rng_check.check_generator({name}) expected ok={ok}: {r}")
+    if r["ok"] is not ok or (failing and r["checks"].get(failing) is not False):
+        sys.exit(f"FAIL: rng_check.check_generator({name}) expected ok={ok} (failing {failing}): {r}")
 if random.getstate() != state:
     sys.exit("FAIL: the generator check did not restore the state of the random module")
-print("  content check: clock-seeded, Mersenne Twister, duplicating and negative generators are refused under new names; an OS-random control passes.")
+if (time.time, time.time_ns, time.perf_counter_ns, dtm.datetime, dtm.date, imported_time_ns, imported_datetime) != clocks \
+        or abs(time.time() - rng_check.FROZEN_CLOCK) < 1:
+    sys.exit("FAIL: the generator check did not restore time / datetime")
+print("  content check: generators seeded from the passed clock, time.time_ns(), an imported time_ns, datetime.now()"
+      " and perf_counter_ns, a Mersenne Twister, a duplicating, a negative and a length-padded 32-bit generator are"
+      " refused under new names; an OS-random control passes; time, datetime and random are restored.")
 PY
-echo "PASS [4]: reproducible, weak-PRNG, duplicating, out-of-range and short generators are refused (409) by content; startup and pre-issuance gates hold; safe change and issuance still work."
+echo "PASS [4]: clock/time/datetime-seeded, weak-PRNG, duplicating, out-of-range, padded and short generators are refused (409) by content; startup and pre-issuance gates hold; safe change and issuance still work."
 
 echo "=== [5] Lab isolation (both branches): published port, network, user, filesystem, capabilities ==="
 python3 - "$ca_cid" "$gw_cid" "$PORT" <<'PY'

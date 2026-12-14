@@ -3,6 +3,7 @@
 - 発行中かどうかに関係なく、影響を受けた発行環境のすべての発行局を含める
   （新規発行を終えた発行局にも、有効な証明書が残っている）。
 - 修正時刻は発行環境（証明書の種類）ごとに違うので、1つの時刻にまとめない。
+- まだ修正していない（remediated_at が空の）影響環境は、notBefore に関係なくすべて対象にする。
 """
 import ledger
 
@@ -16,8 +17,7 @@ def affected_certificates() -> list[dict]:
           JOIN issuers i          ON i.issuer_key = c.issuer_key
           JOIN rng_environments e ON e.env_key = i.env_key
          WHERE e.affected = 1
-           AND e.remediated_at IS NOT NULL
-           AND c.not_before < e.remediated_at
+           AND (e.remediated_at IS NULL OR c.not_before < e.remediated_at)
            AND c.revoked = 0
            AND c.not_after > ?
          ORDER BY c.cert_id
